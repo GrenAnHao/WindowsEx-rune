@@ -67,6 +67,9 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// Whether the trailing 16-byte `Target` projection slot of `self.globals` has been
+    /// explicitly zero-initialized on the GPU.
+    pub globals_target_zeroed: bool,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     pub lost: (u64, u64),
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
@@ -160,6 +163,7 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
+            globals_target_zeroed: false,
             lost: (0, 0),
             atlas_resets: 0,
             atlas_clock: 0,

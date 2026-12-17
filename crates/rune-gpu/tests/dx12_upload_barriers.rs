@@ -626,3 +626,273 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     let copied = readback_bytes(&device, &rb, 64);
     assert_eq!(u32::from_le_bytes(copied[0..4].try_into().unwrap()), 42);
 }
+
+#[test]
+fn recycled_placed_default_buffer_is_zero_initialized_and_preserves_partial_write() {
+    let (_instance, device, queue) = open_warp();
+    assert!(
+        device.placed_suballocation_enabled(),
+        "WARP adapter must exercise placed suballocation"
+    );
+
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("recycled_buf_rb"),
+            size: 512,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create readback");
+
+    let dirty = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("dirty_placed_buf"),
+            size: 512,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .expect("dirty");
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+
+    let mut sentinel = Vec::with_capacity(512);
+    for _ in 0..128 {
+        sentinel.extend_from_slice(&1234.5_f32.to_le_bytes());
+    }
+    queue
+        .write_buffer(&dirty, 0, &sentinel)
+        .expect("write sentinel");
+    let mut enc1 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("dirty_flush") })
+        .expect("enc1");
+    enc1.copy_buffer_to_buffer(&dirty, 0, &rb, 0, 512)
+        .expect("copy dirty");
+    queue.submit([enc1.finish().expect("finish 1")]).expect("submit 1");
+    device.poll(PollType::wait_indefinitely()).expect("poll 1");
+    drop(dirty);
+
+    let reused = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("reused_placed_buf"),
+            size: 272,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .expect("reused");
+    assert_eq!(
+        device.memory_stats().placed_heaps,
+        1,
+        "reused UNIFORM buffer should suballocate from existing 4 MiB placed heap"
+    );
+
+    queue
+        .write_buffer(&reused, 0, &[0xA5u8; 32])
+        .expect("partial header write");
+    let mut enc2 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("reused_readback") })
+        .expect("enc2");
+    enc2.copy_buffer_to_buffer(&reused, 0, &rb, 0, 272)
+        .expect("copy reused");
+    queue.submit([enc2.finish().expect("finish 2")]).expect("submit 2");
+    device.poll(PollType::wait_indefinitely()).expect("poll 2");
+
+    let out = readback_bytes(&device, &rb, 272);
+    assert_eq!(&out[0..32], &[0xA5u8; 32]);
+    assert!(
+        out[32..272].iter().all(|&b| b == 0),
+        "recycled placed DEFAULT buffer tail (including [256..272]) must be zero-initialized, got {:?}",
+        &out[256..272]
+    );
+}
+
+#[test]
+fn recycled_placed_default_textures_non_rt_and_rt_are_zero_initialized() {
+    let (_instance, device, queue) = open_warp();
+    assert!(
+        device.placed_suballocation_enabled(),
+        "WARP adapter must exercise placed suballocation"
+    );
+
+    let w = 64u32;
+    let h = 64u32;
+    let row_bytes = w * 4;
+    let total_bytes = (row_bytes * h) as usize;
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("recycled_tex_rb"),
+            size: total_bytes as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("tex readback");
+
+    // Part A: NonRtDsTextures (sampled + COPY_DST + COPY_SRC)
+    let dirty_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("dirty_non_rt_tex"),
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .expect("dirty_tex");
+    queue
+        .write_texture(
+            &dirty_tex,
+            0,
+            Origin3d::ZERO,
+            &vec![0xCCu8; total_bytes],
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        )
+        .expect("write dirty_tex");
+    let mut enc_a1 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("tex_a1") })
+        .expect("enc_a1");
+    enc_a1
+        .copy_texture_to_buffer(
+            &dirty_tex,
+            0,
+            Origin3d::ZERO,
+            &rb,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        )
+        .expect("copy dirty_tex");
+    queue.submit([enc_a1.finish().expect("finish a1")]).expect("submit a1");
+    device.poll(PollType::wait_indefinitely()).expect("poll a1");
+    drop(dirty_tex);
+
+    let reused_tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("reused_non_rt_tex"),
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .expect("reused_tex");
+    queue
+        .write_texture(
+            &reused_tex,
+            0,
+            Origin3d { x: 8, y: 8, z: 0 },
+            &[0x55u8; 8 * 8 * 4],
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * 4), rows_per_image: Some(8) },
+            Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        )
+        .expect("partial write reused_tex");
+    let mut enc_a2 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("tex_a2") })
+        .expect("enc_a2");
+    enc_a2
+        .copy_texture_to_buffer(
+            &reused_tex,
+            0,
+            Origin3d::ZERO,
+            &rb,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        )
+        .expect("copy reused_tex");
+    queue.submit([enc_a2.finish().expect("finish a2")]).expect("submit a2");
+    device.poll(PollType::wait_indefinitely()).expect("poll a2");
+
+    let out_a = readback_bytes(&device, &rb, total_bytes as u64);
+    assert_eq!(&out_a[0..4], &[0, 0, 0, 0], "texel (0,0) must be zero");
+    let end_off = ((63 * w + 63) * 4) as usize;
+    assert_eq!(&out_a[end_off..end_off + 4], &[0, 0, 0, 0], "texel (63,63) must be zero");
+    let inside_off = ((10 * w + 10) * 4) as usize;
+    assert_eq!(&out_a[inside_off..inside_off + 4], &[0x55; 4], "patch texel (10,10) must be preserved");
+    drop(reused_tex);
+
+    // Part B: RtDsTextures (RENDER_ATTACHMENT + COPY_SRC)
+    let dirty_rt = device
+        .create_texture(&TextureDescriptor {
+            label: Some("dirty_rt_tex"),
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .expect("dirty_rt");
+    let dirty_rt_view = dirty_rt
+        .create_view(&TextureViewDescriptor::default())
+        .expect("dirty_rt_view");
+    let mut enc_b1 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("rt_b1") })
+        .expect("enc_b1");
+    {
+        let _pass = enc_b1
+            .begin_render_pass(&Dx12RenderPassDescriptor {
+                label: Some("dirty_clear_pass"),
+                color_attachments: &[Some(Dx12RenderPassColorAttachment {
+                    view: &dirty_rt_view,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color { r: 1.0, g: 0.2, b: 0.4, a: 1.0 }),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+            })
+            .expect("begin clear pass");
+    }
+    enc_b1
+        .copy_texture_to_buffer(
+            &dirty_rt,
+            0,
+            Origin3d::ZERO,
+            &rb,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        )
+        .expect("copy dirty_rt");
+    queue.submit([enc_b1.finish().expect("finish b1")]).expect("submit b1");
+    device.poll(PollType::wait_indefinitely()).expect("poll b1");
+    drop(dirty_rt_view);
+    drop(dirty_rt);
+
+    let reused_rt = device
+        .create_texture(&TextureDescriptor {
+            label: Some("reused_rt_tex"),
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .expect("reused_rt");
+    let mut enc_b2 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("rt_b2") })
+        .expect("enc_b2");
+    enc_b2
+        .copy_texture_to_buffer(
+            &reused_rt,
+            0,
+            Origin3d::ZERO,
+            &rb,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        )
+        .expect("copy reused_rt without clearing");
+    queue.submit([enc_b2.finish().expect("finish b2")]).expect("submit b2");
+    device.poll(PollType::wait_indefinitely()).expect("poll b2");
+
+    let out_b = readback_bytes(&device, &rb, total_bytes as u64);
+    assert!(
+        out_b.iter().all(|&b| b == 0),
+        "recycled placed RT texture must be zero-initialized before first read, first pixel={:?}",
+        &out_b[0..4]
+    );
+}

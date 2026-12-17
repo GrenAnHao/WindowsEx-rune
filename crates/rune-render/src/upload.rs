@@ -642,6 +642,12 @@ impl Renderer {
             .swap(pack(viewport), Ordering::Relaxed)
             != pack(viewport);
         let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
+        if !self.uploads.globals_target_zeroed {
+            let fallback_offset = self.globals.size() - 16;
+            let zeros = [0.0f32; 4];
+            staging.write_buffer(&self.globals, fallback_offset, bytemuck::cast_slice(&zeros));
+            self.uploads.globals_target_zeroed = true;
+        }
         let globals_plan =
             plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
         if globals_plan != GlobalsWritePlan::None {
@@ -800,5 +806,81 @@ impl Renderer {
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
         write_out.matched_ui
+    }
+}
+
+#[cfg(test)]
+mod globals_zero_tests {
+    #[test]
+    fn uploads_default_starts_with_unzeroed_globals_target_flag() {
+        assert!(!super::state::Uploads::default().globals_target_zeroed);
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    #[test]
+    fn renderer_created_after_dirty_uniform_recycle_zeros_globals_tail_and_draws() {
+        use bytemuck::Zeroable;
+
+        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        ) else {
+            return;
+        };
+        let Ok((device, queue)) =
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        // Pollute placed DEFAULT buffer memory with large non-zero floats at [0..512), including
+        // bytes [256..272] where `Renderer.globals` binds `projection: vec4<f32>`, then drop them.
+        let mut dirty_data = Vec::with_capacity(512);
+        for _ in 0..128 {
+            dirty_data.extend_from_slice(&4096.0_f32.to_le_bytes());
+        }
+        for _ in 0..4 {
+            let dirty = device.create_buffer(&rune_gpu::BufferDescriptor {
+                label: Some("dirty_uniform_slot"),
+                size: 512,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&dirty, 0, &dirty_data);
+            queue.submit(std::iter::empty());
+            device
+                .poll(rune_gpu::PollType::wait_indefinitely())
+                .expect("poll after dirty buffer write");
+        }
+
+        let size = (128u32, 128u32);
+        let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+        assert!(!renderer.uploads.globals_target_zeroed);
+
+        let mut atlas = crate::Atlas::new();
+        let instances = vec![crate::Instance {
+            rect: [8.0, 8.0, 96.0, 96.0],
+            fill: [0.2, 0.4, 0.95, 1.0],
+            params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+            clip: crate::NO_CLIP,
+            ..Zeroable::zeroed()
+        }];
+
+        renderer.prepare(&device, &queue, &mut atlas, &instances, size);
+        assert!(renderer.uploads.globals_target_zeroed);
+
+        let target = crate::Offscreen::new(&device, size.0, size.1).with_readback(&device);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw_with_backdrop(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0], &mut |_, _| {});
+        target.copy(&mut enc);
+        let _ = renderer.submit(&queue, enc);
+
+        let rgba = target.read(&device);
+        let px = ((40 * size.0 + 40) * 4) as usize;
+        assert!(
+            rgba[px + 2] > 100 && rgba[px + 3] > 200,
+            "fresh Renderer must draw full pixels after dirty buffer recycle, got {:?}",
+            &rgba[px..px + 4]
+        );
     }
 }

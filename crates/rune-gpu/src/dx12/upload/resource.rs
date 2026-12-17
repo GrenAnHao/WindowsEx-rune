@@ -105,7 +105,7 @@ impl Dx12Buffer {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: flags,
         };
-        let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
+        let (resource, placed, reused) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
             allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None)?
         } else {
             let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
@@ -122,7 +122,7 @@ impl Dx12Buffer {
                 )
             }
             .map_err(|e| Dx12Error::from_win("CreateCommittedResource(host buffer)", &e))?;
-            (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None)
+            (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None, false)
         };
         set_debug_name(&resource, desc.label);
 
@@ -161,7 +161,7 @@ impl Dx12Buffer {
             mapped_ptr,
             _placed: placed,
         });
-        Ok(Self {
+        let buf = Self {
             resource,
             gpu_va,
             size: desc.size,
@@ -177,7 +177,11 @@ impl Dx12Buffer {
             host_write_lock: Arc::new(Mutex::new(())),
             sync: Arc::clone(sync),
             inner,
-        })
+        };
+        if reused && !desc.mapped_at_creation {
+            sync.upload_ring.stage_buffer_zero_init(buf.clone(), aligned_size);
+        }
+        Ok(buf)
     }
 
     #[inline]
@@ -277,6 +281,7 @@ impl Dx12Texture {
         device: &ID3D12Device,
         allocator: &Arc<Dx12MemoryAllocator>,
         heaps: &Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
         let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
@@ -332,7 +337,7 @@ impl Dx12Texture {
         } else {
             HeapClass::NonRtDsTextures
         };
-        let (resource, placed) = allocator.alloc_default_resource(
+        let (resource, placed, reused) = allocator.alloc_default_resource(
             device,
             class,
             &rdesc,
@@ -341,7 +346,7 @@ impl Dx12Texture {
         )?;
         set_debug_name(&resource, desc.label);
         let sub_count = (mips as usize) * (array_layers as usize);
-        Ok(Self {
+        let tex = Self {
             resource,
             size: desc.size,
             mip_level_count: mips,
@@ -356,7 +361,11 @@ impl Dx12Texture {
             device: device.clone(),
             heaps: Arc::clone(heaps),
             inner: Arc::new(Dx12TextureInner { _placed: placed }),
-        })
+        };
+        if reused {
+            sync.upload_ring.stage_texture_zero_init(tex.clone());
+        }
+        Ok(tex)
     }
 
     #[allow(dead_code)]

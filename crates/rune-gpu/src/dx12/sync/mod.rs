@@ -23,6 +23,7 @@ use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
+use crate::error_hub::ErrorHub;
 use crate::types;
 
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
@@ -76,6 +77,7 @@ pub struct Dx12SyncState {
     allocator_pool: Mutex<Vec<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
     temp_lists: Mutex<Vec<Option<SendCom<ID3D12CommandList>>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
+    pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) work_callbacks: Mutex<Vec<PendingWorkCallback>>,
     pub(crate) map_callbacks: Mutex<Vec<PendingMapCallback>>,
 }
@@ -103,9 +105,16 @@ impl Dx12SyncState {
             allocator_pool: Mutex::new(Vec::new()),
             temp_lists: Mutex::new(Vec::new()),
             in_flight: Mutex::new(VecDeque::new()),
+            error_hub: ErrorHub::new(),
             work_callbacks: Mutex::new(Vec::new()),
             map_callbacks: Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub(crate) fn with_error_hub(mut self, error_hub: Arc<ErrorHub>) -> Self {
+        self.error_hub = error_hub;
+        self
     }
 
     pub(crate) fn acquire_allocator(
@@ -366,6 +375,12 @@ pub struct Dx12Queue {
 }
 
 impl Dx12Queue {
+    /// Returns the `ErrorHub` shared with the parent [`Dx12Device`].
+    #[inline]
+    pub(crate) fn error_hub(&self) -> &ErrorHub {
+        &self.sync.error_hub
+    }
+
     /// Returns `true` when this queue belongs to `device`.
     #[inline]
     pub fn belongs_to(&self, device: &Dx12Device) -> bool {

@@ -75,7 +75,13 @@ impl Queue {
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
         let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
-        self.0.submit(cbs).unwrap_or_else(|_| SubmissionIndex::new(0))
+        match self.0.submit(cbs) {
+            Ok(idx) => idx,
+            Err(err) => {
+                resources::report_dx12_error(self.0.error_hub(), &err);
+                SubmissionIndex::new(0)
+            }
+        }
     }
 
     pub fn present(&self, texture: SurfaceTexture) {

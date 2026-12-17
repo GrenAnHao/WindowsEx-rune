@@ -20,6 +20,7 @@ use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, ma
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+const ZERO_BUF_SIZE: u64 = 256 * 1024;
 
 /// Shared persistently mapped slab backing one or more [`UploadSlice`]s.
 pub(crate) struct UploadSlabInner {
@@ -217,6 +218,13 @@ enum StagedCopy {
         rows_per_slice: u32,
         format: DXGI_FORMAT,
     },
+    ZeroBuffer {
+        dst: Dx12Buffer,
+        size: u64,
+    },
+    ZeroTexture {
+        dst: Dx12Texture,
+    },
 }
 
 /// Statistics for the persistently mapped upload ring.
@@ -234,6 +242,7 @@ struct UploadRingInner {
     in_flight: VecDeque<UploadSlab>,
     recycled: Vec<UploadSlab>,
     staged: Vec<StagedCopy>,
+    zero_buf: Option<ID3D12Resource>,
     total_map_calls: u64,
     total_uploads: u64,
 }
@@ -251,6 +260,7 @@ impl UploadRing {
                 in_flight: VecDeque::new(),
                 recycled: Vec::new(),
                 staged: Vec::new(),
+                zero_buf: None,
                 total_map_calls: 0,
                 total_uploads: 0,
             }),
@@ -306,10 +316,302 @@ impl UploadRing {
             .staged
             .iter()
             .filter_map(|copy| match copy {
-                StagedCopy::Buffer { dst, .. } => Some(dst.clone()),
-                StagedCopy::Texture { .. } => None,
+                StagedCopy::Buffer { dst, .. } | StagedCopy::ZeroBuffer { dst, .. } => {
+                    Some(dst.clone())
+                }
+                StagedCopy::Texture { .. } | StagedCopy::ZeroTexture { .. } => None,
             })
             .collect()
+    }
+
+    pub(crate) fn stage_buffer_zero_init(&self, dst: Dx12Buffer, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged
+            .push(StagedCopy::ZeroBuffer { dst, size });
+    }
+
+    pub(crate) fn stage_texture_zero_init(&self, dst: Dx12Texture) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staged
+            .push(StagedCopy::ZeroTexture { dst });
+    }
+
+    fn ensure_zero_buffer(&self, device: &ID3D12Device) -> Result<ID3D12Resource, Dx12Error> {
+        if let Some(existing) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .zero_buf
+            .clone()
+        {
+            return Ok(existing);
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: ZERO_BUF_SIZE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut raw: Option<ID3D12Resource> = None;
+        // SAFETY: valid committed `UPLOAD` zero-fill source buffer permanently in `GENERIC_READ`.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut raw,
+            )
+        }
+        .map_err(|e| Dx12Error::from_win("CreateCommittedResource(ZeroBuffer)", &e))?;
+        let resource = raw.ok_or_else(|| Dx12Error::OutOfMemory("null ZeroBuffer".into()))?;
+        let mut ptr_raw = ptr::null_mut();
+        let read_none = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: freshly created `UPLOAD` buffer mapped temporarily for zero-initialization.
+        unsafe { resource.Map(0, Some(&read_none), Some(&mut ptr_raw)) }
+            .map_err(|e| Dx12Error::from_win("Map(ZeroBuffer)", &e))?;
+        if ptr_raw.is_null() {
+            return Err(Dx12Error::OutOfMemory("Map(ZeroBuffer) returned null".into()));
+        }
+        // SAFETY: `ptr_raw` points to `ZERO_BUF_SIZE` writable mapped bytes; unmapped right below.
+        unsafe {
+            ptr::write_bytes(ptr_raw.cast::<u8>(), 0, ZERO_BUF_SIZE as usize);
+            let written = D3D12_RANGE { Begin: 0, End: ZERO_BUF_SIZE as usize };
+            resource.Unmap(0, Some(&written));
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = guard.zero_buf.get_or_insert(resource).clone();
+        Ok(cached)
+    }
+
+    fn record_zero_buffer(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        retained: &mut RetainedResources,
+        dst: Dx12Buffer,
+        size: u64,
+    ) -> Result<(), Dx12Error> {
+        let zero_buf = self.ensure_zero_buffer(device)?;
+        dst.transition_on(list, D3D12_RESOURCE_STATE_COPY_DEST);
+        let mut offset = 0u64;
+        while offset < size {
+            let chunk = (size - offset).min(ZERO_BUF_SIZE);
+            // SAFETY: valid buffer copy from shared zero-filled upload source to `dst`.
+            unsafe { list.CopyBufferRegion(&dst.resource, offset, &zero_buf, 0, chunk) };
+            offset += chunk;
+        }
+        dst.transition_on(list, D3D12_RESOURCE_STATE_COMMON);
+        retained.raw_resources.push(zero_buf);
+        retained.buffers.push(dst);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_zero_subresource_strips(
+        list: &ID3D12GraphicsCommandList,
+        dst: &Dx12Texture,
+        sub: u32,
+        dst_z: u32,
+        src: &ID3D12Resource,
+        src_offset: u64,
+        format: DXGI_FORMAT,
+        copy_w: u32,
+        bh: u32,
+        height_blocks: u32,
+        rows_per_strip_blocks: u32,
+        row_pitch: u32,
+    ) {
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: caller pushes `dst` into `retained.textures`.
+            pResource: unsafe { borrow_interface_temporarily(&dst.resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let mut yb = 0u32;
+        while yb < height_blocks {
+            let cur_blocks = (height_blocks - yb).min(rows_per_strip_blocks);
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: caller retains `src` through submission completion.
+                pResource: unsafe { borrow_interface_temporarily(src) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: src_offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: format,
+                            Width: copy_w,
+                            Height: cur_blocks * bh,
+                            Depth: 1,
+                            RowPitch: row_pitch,
+                        },
+                    },
+                },
+            };
+            // SAFETY: valid block-aligned zero-strip copy on open command list.
+            unsafe { list.CopyTextureRegion(&dst_loc, 0, yb * bh, dst_z, &src_loc, None) };
+            yb += cur_blocks;
+        }
+    }
+
+    fn record_zero_texture(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        retained: &mut RetainedResources,
+        dst: Dx12Texture,
+    ) -> Result<(), Dx12Error> {
+        if dst.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+            let is_depth = dst.format.has_depth_aspect() || dst.format.has_stencil_aspect();
+            let view_dim = if dst.array_layer_count > 1 {
+                types::TextureViewDimension::D2Array
+            } else {
+                types::TextureViewDimension::D2
+            };
+            for layer in 0..dst.array_layer_count {
+                for mip in 0..dst.mip_level_count {
+                    let sub = dst.calc_subresource(mip, layer);
+                    let view = dst.create_view(&types::TextureViewDescriptor {
+                        label: None,
+                        format: Some(dst.format),
+                        dimension: Some(view_dim),
+                        usage: None,
+                        aspect: types::TextureAspect::All,
+                        base_mip_level: mip,
+                        mip_level_count: Some(1),
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                    })?;
+                    if !is_depth {
+                        if let Some(rtv) = view.rtv() {
+                            dst.transition_subresource_on(
+                                list,
+                                sub,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            );
+                            // SAFETY: valid RTV handle in `RENDER_TARGET` state.
+                            unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
+                            dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COMMON);
+                            retained.views.push(view);
+                        }
+                    } else if let Some(dsv) = view.dsv() {
+                        let clear_flags = D3D12_CLEAR_FLAGS(
+                            (i32::from(dst.format.has_depth_aspect()) * D3D12_CLEAR_FLAG_DEPTH.0)
+                                | (i32::from(dst.format.has_stencil_aspect())
+                                    * D3D12_CLEAR_FLAG_STENCIL.0),
+                        );
+                        dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        // SAFETY: valid DSV handle in `DEPTH_WRITE` state.
+                        unsafe { list.ClearDepthStencilView(dsv, clear_flags, 0.0, 0, None) };
+                        dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COMMON);
+                        retained.views.push(view);
+                    }
+                }
+            }
+            retained.textures.push(dst);
+            return Ok(());
+        }
+
+        if let Some(bpb) = dst.format.block_copy_size(None)
+            && dst.sample_count == 1
+        {
+            let (bw, bh) = dst.format.block_dimensions();
+            let fmt = map_texture_format(dst.format);
+            let mut zero_buf: Option<ID3D12Resource> = None;
+            for mip in 0..dst.mip_level_count {
+                let mip_ext = dst.size.mip_level_size(mip, dst.dimension);
+                let copy_w = mip_ext.width.div_ceil(bw) * bw;
+                let copy_h = mip_ext.height.div_ceil(bh) * bh;
+                let width_blocks = copy_w / bw;
+                let height_blocks = copy_h / bh;
+                let dense_row = width_blocks.saturating_mul(bpb);
+                let align_mask = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
+                let row_pitch = (dense_row.saturating_add(align_mask)) & !align_mask;
+                let (src_res, src_offset, rows_per_strip_blocks) =
+                    if u64::from(row_pitch) <= ZERO_BUF_SIZE {
+                        let buf = match &zero_buf {
+                            Some(b) => b.clone(),
+                            None => {
+                                let b = self.ensure_zero_buffer(device)?;
+                                retained.raw_resources.push(b.clone());
+                                zero_buf = Some(b.clone());
+                                b
+                            }
+                        };
+                        (buf, 0u64, (ZERO_BUF_SIZE / u64::from(row_pitch)).max(1) as u32)
+                    } else {
+                        let mut slice = self.alloc_upload_slice(
+                            device,
+                            u64::from(row_pitch),
+                            u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
+                        )?;
+                        slice.as_mut_slice().fill(0);
+                        let buf = slice.upload_ref.resource.clone();
+                        let off = slice.upload_ref.offset;
+                        retained.upload_slices.push(slice);
+                        (buf, off, 1u32)
+                    };
+
+                if dst.dimension == types::TextureDimension::D3 {
+                    let sub = dst.calc_subresource(mip, 0);
+                    dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
+                    for z in 0..mip_ext.depth_or_array_layers {
+                        Self::copy_zero_subresource_strips(
+                            list,
+                            &dst,
+                            sub,
+                            z,
+                            &src_res,
+                            src_offset,
+                            fmt,
+                            copy_w,
+                            bh,
+                            height_blocks,
+                            rows_per_strip_blocks,
+                            row_pitch,
+                        );
+                    }
+                    dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COMMON);
+                } else {
+                    for layer in 0..dst.array_layer_count {
+                        let sub = dst.calc_subresource(mip, layer);
+                        dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
+                        Self::copy_zero_subresource_strips(
+                            list,
+                            &dst,
+                            sub,
+                            0,
+                            &src_res,
+                            src_offset,
+                            fmt,
+                            copy_w,
+                            bh,
+                            height_blocks,
+                            rows_per_strip_blocks,
+                            row_pitch,
+                        );
+                        dst.transition_subresource_on(list, sub, D3D12_RESOURCE_STATE_COMMON);
+                    }
+                }
+            }
+        }
+        retained.textures.push(dst);
+        Ok(())
     }
 
     pub(crate) fn enqueue_staged_buffer_slice(
@@ -627,6 +929,12 @@ impl UploadRing {
                     }
                     retained.upload_slices.push(slice);
                     retained.textures.push(dst);
+                }
+                StagedCopy::ZeroBuffer { dst, size } => {
+                    self.record_zero_buffer(device, &list, &mut retained, dst, size)?;
+                }
+                StagedCopy::ZeroTexture { dst } => {
+                    self.record_zero_texture(device, &list, &mut retained, dst)?;
                 }
             }
         }

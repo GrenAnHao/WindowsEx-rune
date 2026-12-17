@@ -249,7 +249,8 @@ impl Renderer {
         self.release_pipeline_cache();
         self.uploads.prefix_stats = upload::UploadPrefixStats::new();
         self.uploads.stats_epoch = upload::prefix::next_upload_stats_epoch();
-        self.uploads.give_back_instances();
+        self.forget_instances();
+        self.uploads.sync_gauge();
         self.uploads.give_back_rect();
         self.uploads.trim();
         self.image_batches.clear();
@@ -415,5 +416,159 @@ impl Renderer {
             clear_quad,
             damage,
         })
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos"), not(target_arch = "wasm32")))]
+mod park_tests {
+    use bytemuck::Zeroable;
+
+    use crate::{Atlas, Instance, KIND_GLYPH, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+    fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+    }
+
+    #[test]
+    fn clear_for_park_forgets_compact_glyphs_and_reprepares_with_backdrop() {
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let size = (256u32, 128u32);
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let mut atlas = Atlas::new();
+        atlas.data = vec![255u8; (crate::ATLAS_SIZE * 16) as usize];
+        atlas.dirty = Some((0, 16));
+
+        let mut instances = Vec::new();
+        instances.push(Instance {
+            rect: [8.0, 8.0, 240.0, 48.0],
+            fill: [0.12, 0.24, 0.56, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        });
+        for i in 0..12 {
+            instances.push(Instance {
+                rect: [16.0 + (i as f32) * 14.0, 72.0, 10.0, 12.0],
+                fill: [1.0, 1.0, 1.0, 1.0],
+                params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                uv: [0.0, 0.0, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            });
+        }
+
+        let target = Offscreen::new(&device, size.0, size.1).with_readback(&device);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        // Pump frames via `renderer.submit` so `first_frame_submitted` arms compact-glyph building.
+        for _ in 0..60 {
+            renderer.prepare(&device, &queue, &mut atlas, &instances, size);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.draw_with_backdrop(&mut enc, &target.view, clear, &mut |_, _| {});
+            let _ = renderer.submit(&queue, enc);
+            if renderer
+                .compact_glyphs
+                .active()
+                .is_some_and(|cg| cg.sync.is_synced())
+            {
+                break;
+            }
+            renderer.wait_compact_glyphs();
+        }
+        assert!(
+            renderer
+                .compact_glyphs
+                .active()
+                .is_some_and(|cg| cg.sync.is_synced()),
+            "compact_glyphs must become active and synced before park"
+        );
+
+        renderer.clear_for_park();
+        if let Some(cg) = renderer.compact_glyphs.active() {
+            assert!(
+                !cg.sync.is_synced(),
+                "clear_for_park must unsync compact_glyphs when active, got {:?}",
+                cg.sync
+            );
+            assert!(
+                cg.wide_skipped.is_empty(),
+                "clear_for_park must clear wide_skipped, got {:?}",
+                cg.wide_skipped
+            );
+            assert!(
+                cg.plan.runs.is_empty(),
+                "clear_for_park must clear compact plan runs, got {:?}",
+                cg.plan.runs
+            );
+        }
+
+        // Reopen on a freshly recreated target: Frame 1 must already draw both the rect and the
+        // glyphs cleanly via wide fallback even while compact glyphs rebuild asynchronously without
+        // a DevicePipelineGuard.
+        renderer.prepare(&device, &queue, &mut atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw_with_backdrop(&mut enc, &target.view, clear, &mut |_, _| {});
+        target.copy(&mut enc);
+        let _ = renderer.submit(&queue, enc);
+        let frame1_rgba = target.read(&device);
+        let rect_idx = ((20 * size.0 + 20) * 4) as usize;
+        assert!(
+            frame1_rgba[rect_idx + 2] > 100,
+            "rect must draw immediately on Frame 1 after reopen, got {:?}",
+            &frame1_rgba[rect_idx..rect_idx + 4]
+        );
+        let glyph_idx = ((78 * size.0 + 20) * 4) as usize;
+        assert!(
+            frame1_rgba[glyph_idx] > 200
+                && frame1_rgba[glyph_idx + 1] > 200
+                && frame1_rgba[glyph_idx + 2] > 200,
+            "glyphs must draw immediately on Frame 1 after reopen, got {:?}",
+            &frame1_rgba[glyph_idx..glyph_idx + 4]
+        );
+
+        // Pump until compact_glyphs completes Inactive -> Building -> Active and re-syncs.
+        let mut synced_rgba = frame1_rgba;
+        for _ in 0..60 {
+            if renderer
+                .compact_glyphs
+                .active()
+                .is_some_and(|cg| cg.sync.is_synced())
+            {
+                break;
+            }
+            renderer.wait_compact_glyphs();
+            renderer.prepare(&device, &queue, &mut atlas, &instances, size);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.draw_with_backdrop(&mut enc, &target.view, clear, &mut |_, _| {});
+            target.copy(&mut enc);
+            let _ = renderer.submit(&queue, enc);
+            synced_rgba = target.read(&device);
+        }
+        assert!(
+            renderer
+                .compact_glyphs
+                .active()
+                .is_some_and(|cg| cg.sync.is_synced()),
+            "compact_glyphs must re-sync after clear_for_park reopen"
+        );
+        assert!(
+            synced_rgba[rect_idx + 2] > 100,
+            "rect must draw after compact_glyphs re-sync, got {:?}",
+            &synced_rgba[rect_idx..rect_idx + 4]
+        );
+        assert!(
+            synced_rgba[glyph_idx] > 200
+                && synced_rgba[glyph_idx + 1] > 200
+                && synced_rgba[glyph_idx + 2] > 200,
+            "compact glyph must draw after re-sync, got {:?}",
+            &synced_rgba[glyph_idx..glyph_idx + 4]
+        );
     }
 }

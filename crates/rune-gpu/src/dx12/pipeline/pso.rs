@@ -68,24 +68,26 @@ impl Dx12RenderPipeline {
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        let vs_bytes = desc
+        let (mut vs_bytes, vs_builtin) = desc
             .vertex
             .module
-            .resolve_bytecode(
+            .resolve_bytecode_checked(
                 desc.vertex.entry_point,
                 ShaderStageKind::Vertex,
                 &desc.layout.bindings,
                 desc.vertex.constants,
+                true,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
-        let fs_bytes = match &desc.fragment {
+        let mut fs_resolved = match &desc.fragment {
             Some(frag) => Some(
                 frag.module
-                    .resolve_bytecode(
+                    .resolve_bytecode_checked(
                         frag.entry_point,
                         ShaderStageKind::Fragment,
                         &desc.layout.bindings,
                         frag.constants,
+                        true,
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),
@@ -205,19 +207,19 @@ impl Dx12RenderPipeline {
                 (D3D12_DEPTH_STENCIL_DESC::default(), DXGI_FORMAT_UNKNOWN)
             };
 
-        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: `desc.layout.raw` outlives `CreateGraphicsPipelineState`.
             pRootSignature: unsafe { borrow_interface_temporarily(&desc.layout.raw) },
             VS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: vs_bytes.as_ptr().cast(),
                 BytecodeLength: vs_bytes.len(),
             },
-            PS: fs_bytes.as_ref().map_or_else(D3D12_SHADER_BYTECODE::default, |b| {
-                D3D12_SHADER_BYTECODE {
+            PS: fs_resolved
+                .as_ref()
+                .map_or_else(D3D12_SHADER_BYTECODE::default, |(b, _)| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: b.as_ptr().cast(),
                     BytecodeLength: b.len(),
-                }
-            }),
+                }),
             BlendState: D3D12_BLEND_DESC {
                 AlphaToCoverageEnable: desc.multisample.alpha_to_coverage_enabled.into(),
                 IndependentBlendEnable: true.into(),
@@ -252,12 +254,62 @@ impl Dx12RenderPipeline {
         };
 
         // Serialize raw PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash!
-        let raw: ID3D12PipelineState = {
+        let created = {
             let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
             unsafe { device.CreateGraphicsPipelineState(&pso_desc) }
-        }
-        .map_err(|e| Dx12Error::from_win("CreateGraphicsPipelineState", &e))?;
+        };
+        let raw: ID3D12PipelineState = match created {
+            Ok(raw) => raw,
+            Err(first_err) => {
+                let fs_builtin = fs_resolved.as_ref().is_some_and(|(_, used)| *used);
+                let has_compiler = crate::dx12::shader::wgsl_compiler().is_some();
+                if (vs_builtin || fs_builtin) && has_compiler {
+                    if vs_builtin
+                        && let Ok((compiled_vs, _)) = desc.vertex.module.resolve_bytecode_checked(
+                            desc.vertex.entry_point,
+                            ShaderStageKind::Vertex,
+                            &desc.layout.bindings,
+                            desc.vertex.constants,
+                            false,
+                        )
+                    {
+                        vs_bytes = compiled_vs;
+                        pso_desc.VS = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: vs_bytes.as_ptr().cast(),
+                            BytecodeLength: vs_bytes.len(),
+                        };
+                    }
+                    if fs_builtin
+                        && let Some(frag) = &desc.fragment
+                        && let Ok((compiled_fs, _)) = frag.module.resolve_bytecode_checked(
+                            frag.entry_point,
+                            ShaderStageKind::Fragment,
+                            &desc.layout.bindings,
+                            frag.constants,
+                            false,
+                        )
+                    {
+                        fs_resolved = Some((compiled_fs, false));
+                        pso_desc.PS = fs_resolved.as_ref().map_or_else(
+                            D3D12_SHADER_BYTECODE::default,
+                            |(b, _)| D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: b.as_ptr().cast(),
+                                BytecodeLength: b.len(),
+                            },
+                        );
+                    }
+                    let retry_res = {
+                        let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: `pso_desc` pointers remain valid across retry on layout-specific WGSL bytecode.
+                        unsafe { device.CreateGraphicsPipelineState(&pso_desc) }
+                    };
+                    retry_res.map_err(|e| Dx12Error::from_win("CreateGraphicsPipelineState", &e))?
+                } else {
+                    return Err(Dx12Error::from_win("CreateGraphicsPipelineState", &first_err));
+                }
+            }
+        };
         set_debug_name(&raw, desc.label);
 
         // `vs_bytes` and `fs_bytes` drop immediately here — zero retained shader IR!
@@ -291,16 +343,17 @@ impl Dx12ComputePipeline {
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        let cs_bytes = desc
+        let (mut cs_bytes, cs_builtin) = desc
             .module
-            .resolve_bytecode(
+            .resolve_bytecode_checked(
                 desc.entry_point,
                 ShaderStageKind::Compute,
                 &desc.layout.bindings,
                 desc.constants,
+                true,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
-        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: `desc.layout.raw` outlives `CreateComputePipelineState`.
             pRootSignature: unsafe { borrow_interface_temporarily(&desc.layout.raw) },
             CS: D3D12_SHADER_BYTECODE {
@@ -310,12 +363,41 @@ impl Dx12ComputePipeline {
             NodeMask: 0,
             ..Default::default()
         };
-        let raw: ID3D12PipelineState = {
+        let created = {
             let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
             unsafe { device.CreateComputePipelineState(&pso_desc) }
-        }
-        .map_err(|e| Dx12Error::from_win("CreateComputePipelineState", &e))?;
+        };
+        let raw: ID3D12PipelineState = match created {
+            Ok(raw) => raw,
+            Err(first_err) => {
+                let has_compiler = crate::dx12::shader::wgsl_compiler().is_some();
+                if cs_builtin
+                    && has_compiler
+                    && let Ok((compiled_cs, _)) = desc.module.resolve_bytecode_checked(
+                        desc.entry_point,
+                        ShaderStageKind::Compute,
+                        &desc.layout.bindings,
+                        desc.constants,
+                        false,
+                    )
+                {
+                    cs_bytes = compiled_cs;
+                    pso_desc.CS = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs_bytes.as_ptr().cast(),
+                        BytecodeLength: cs_bytes.len(),
+                    };
+                    let retry_res = {
+                        let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: `pso_desc.CS` points into `cs_bytes`, kept live through retry.
+                        unsafe { device.CreateComputePipelineState(&pso_desc) }
+                    };
+                    retry_res.map_err(|e| Dx12Error::from_win("CreateComputePipelineState", &e))?
+                } else {
+                    return Err(Dx12Error::from_win("CreateComputePipelineState", &first_err));
+                }
+            }
+        };
         set_debug_name(&raw, desc.label);
 
         Ok(Self {

@@ -2,7 +2,8 @@
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
 //! - 4 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
 //! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
-//!   (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`) with committed fallback on legacy Intel UMA
+//!   (zero-initialized on heap creation and recycled slot reuse) with committed fallback on
+//!   legacy Intel UMA
 
 #![allow(unsafe_code)]
 
@@ -45,12 +46,11 @@ pub(crate) enum HeapClass {
 
 impl HeapClass {
     fn heap_flags(self) -> D3D12_HEAP_FLAGS {
-        let base = match self {
+        match self {
             Self::Buffers => D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             Self::NonRtDsTextures => D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
             Self::RtDsTextures => D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
-        };
-        base | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        }
     }
 }
 
@@ -59,6 +59,7 @@ struct PlacedBlock {
     heap: ID3D12Heap,
     free: Vec<Range<u64>>,
     live_bytes: u64,
+    virgin_cursor: u64,
 }
 
 impl PlacedBlock {
@@ -70,14 +71,14 @@ impl PlacedBlock {
             Flags: class.heap_flags(),
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: valid 4 MiB `DEFAULT` heap descriptor with `CREATE_NOT_ZEROED`.
+        // SAFETY: valid 4 MiB zero-initialized `DEFAULT` heap descriptor.
         unsafe { device.CreateHeap(&desc, &mut heap) }
             .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT 4MiB)", &e))?;
         let heap = heap.ok_or_else(|| Dx12Error::OutOfMemory("CreateHeap returned null".into()))?;
-        Ok(Self { heap, free: vec![0..size], live_bytes: 0 })
+        Ok(Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 })
     }
 
-    fn alloc(&mut self, size: u64, align: u64) -> Option<Range<u64>> {
+    fn alloc(&mut self, size: u64, align: u64) -> Option<(Range<u64>, bool)> {
         let align = align.max(1);
         for i in 0..self.free.len() {
             let r = self.free[i].clone();
@@ -95,8 +96,10 @@ impl PlacedBlock {
                 if suffix.start < suffix.end {
                     self.free.insert(insert_at, suffix);
                 }
+                let reused = aligned < self.virgin_cursor;
+                self.virgin_cursor = self.virgin_cursor.max(end);
                 self.live_bytes += size;
-                return Some(aligned..end);
+                return Some((aligned..end, reused));
             }
         }
         None
@@ -188,7 +191,7 @@ impl Dx12MemoryAllocator {
         desc: &D3D12_RESOURCE_DESC,
         initial_state: D3D12_RESOURCE_STATES,
         clear_value: Option<&D3D12_CLEAR_VALUE>,
-    ) -> Result<(ID3D12Resource, Option<PlacedAllocation>), Dx12Error> {
+    ) -> Result<(ID3D12Resource, Option<PlacedAllocation>, bool), Dx12Error> {
         if self.placed_suballoc_safe {
             // SAFETY: querying static resource size/alignment for a valid `D3D12_RESOURCE_DESC`.
             let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
@@ -199,17 +202,17 @@ impl Dx12MemoryAllocator {
                 let mut chosen = None;
                 for (idx, slot) in vec.iter_mut().enumerate() {
                     if let Some(block) = slot.as_mut() {
-                        if let Some(range) = block.alloc(info.SizeInBytes, align) {
-                            chosen = Some((idx, range, block.heap.clone()));
+                        if let Some((range, reused)) = block.alloc(info.SizeInBytes, align) {
+                            chosen = Some((idx, range, block.heap.clone(), reused));
                             break;
                         }
                     }
                 }
-                let (block_index, range, heap) = if let Some(found) = chosen {
+                let (block_index, range, heap, reused) = if let Some(found) = chosen {
                     found
                 } else {
                     let mut fresh = PlacedBlock::new(device, class, DEFAULT_HEAP_BLOCK_SIZE)?;
-                    let range = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
+                    let (range, reused) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
                         Dx12Error::OutOfMemory("resource exceeds 4 MiB placed block".into())
                     })?;
                     let heap = fresh.heap.clone();
@@ -220,7 +223,7 @@ impl Dx12MemoryAllocator {
                         vec.push(Some(fresh));
                         vec.len() - 1
                     };
-                    (idx, range, heap)
+                    (idx, range, heap, reused)
                 };
                 drop(pools);
 
@@ -251,6 +254,7 @@ impl Dx12MemoryAllocator {
                                 range,
                                 allocator: Arc::clone(self),
                             }),
+                            reused,
                         ));
                     }
                     Err(err) => {
@@ -268,7 +272,7 @@ impl Dx12MemoryAllocator {
         unsafe {
             device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                D3D12_HEAP_FLAG_NONE,
                 desc,
                 initial_state,
                 clear_ptr,
@@ -279,7 +283,7 @@ impl Dx12MemoryAllocator {
         self.committed_count.fetch_add(1, Ordering::Relaxed);
         let resource = raw
             .ok_or_else(|| Dx12Error::OutOfMemory("CreateCommittedResource returned null".into()))?;
-        Ok((resource, None))
+        Ok((resource, None, false))
     }
 
     fn free_placed(&self, class: HeapClass, block_index: usize, range: Range<u64>) {

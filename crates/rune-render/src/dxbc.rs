@@ -133,6 +133,8 @@ pub(crate) fn shader_from_wgsl(
     label: Option<&str>,
     wgsl: &str,
 ) -> rune_gpu::ShaderModule {
+    #[cfg(feature = "wgsl-compiler")]
+    rune_gpu::register_wgsl_compiler();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label,
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),

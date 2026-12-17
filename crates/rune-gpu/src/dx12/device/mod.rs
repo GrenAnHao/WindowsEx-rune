@@ -349,13 +349,17 @@ impl Dx12Adapter {
         let heaps = Arc::new(DescriptorHeaps::new(&raw)?);
         let allocator = Dx12MemoryAllocator::new(placed_suballoc_safe);
         let upload_ring = UploadRing::new();
-        let sync = Arc::new(Dx12SyncState::new(
-            raw.clone(),
-            queue_raw,
-            self.is_software,
-            upload_ring,
-            Arc::clone(&removed),
-        )?);
+        let error_hub = ErrorHub::new();
+        let sync = Arc::new(
+            Dx12SyncState::new(
+                raw.clone(),
+                queue_raw,
+                self.is_software,
+                upload_ring,
+                Arc::clone(&removed),
+            )?
+            .with_error_hub(Arc::clone(&error_hub)),
+        );
 
         // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
         let adapter_luid = unsafe { raw.GetAdapterLuid() };
@@ -388,7 +392,7 @@ impl Dx12Adapter {
             allocator,
             sync: Arc::clone(&sync),
             cmd_sigs: Arc::new(OnceLock::new()),
-            error_hub: ErrorHub::new(),
+            error_hub,
             counters: Arc::new(Dx12Counters::default()),
         };
         let queue = Dx12Queue { sync };
@@ -580,7 +584,7 @@ impl Dx12Device {
         &self,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Dx12Texture, Dx12Error> {
-        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, desc)
+        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, desc)
     }
 
     pub fn create_sampler(
